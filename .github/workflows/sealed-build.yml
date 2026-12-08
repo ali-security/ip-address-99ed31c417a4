@@ -1,0 +1,86 @@
+name: sealed-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Mocha --grep pattern; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20.5.1"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Test (Node 20)
+        run: |
+          echo "=== Testing with Node 20 ==="
+          node --version
+          npx mocha ${{ inputs.test-filter && format('--grep "{0}"', inputs.test-filter) || '' }}
+
+      - name: Pack (npm 10.1.0, the npm that packed the public tarball)
+        run: |
+          mkdir -p pack-out
+          npx --yes npm@10.1.0 pack --pack-destination pack-out
+          ls -la pack-out
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: pack-out/*.tgz
+          if-no-files-found: error
+
+      # typescript 5.2 / ts-node cannot load on Node 12 (they use `??`), so the
+      # same test files are transpiled to JS here on Node 20 and the compiled
+      # suite then runs under Node 12 with the same mocha.
+      - name: Transpile tests for Node 12
+        run: |
+          rm -rf .node12-tests
+          cat > "$RUNNER_TEMP/tsconfig.node12-tests.json" <<EOF
+          {
+            "extends": "$GITHUB_WORKSPACE/tsconfig.json",
+            "compilerOptions": {
+              "rootDir": "$GITHUB_WORKSPACE",
+              "outDir": "$GITHUB_WORKSPACE/.node12-tests",
+              "declaration": false,
+              "declarationMap": false,
+              "typeRoots": ["$GITHUB_WORKSPACE/node_modules/@types"]
+            },
+            "include": ["$GITHUB_WORKSPACE/src/**/*.ts", "$GITHUB_WORKSPACE/test/**/*.ts"]
+          }
+          EOF
+          npx tsc -p "$RUNNER_TEMP/tsconfig.node12-tests.json"
+          ls -R .node12-tests | head -40
+
+      - name: Setup Node 12
+        uses: actions/setup-node@v4
+        with:
+          node-version: "12"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Test (Node 12, reusing the Node 20 node_modules)
+        run: |
+          echo "=== Testing with Node 12 ==="
+          node --version
+          npx mocha --no-config --recursive --reporter spec \
+            --require source-map-support/register \
+            ${{ inputs.test-filter && format('--grep "{0}"', inputs.test-filter) || '' }} \
+            '.node12-tests/test/**/*.js'
